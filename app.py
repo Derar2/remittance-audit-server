@@ -366,14 +366,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة تدقيق وإرسال الحوالات والموقع والتصريح</title>
+  <title>لوحة تعديل الإحداثيات والتصريح حسب رقم الحوالة</title>
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; }
-    .wrap { max-width: 1060px; margin: 0 auto; display: grid; gap: 16px; }
+    .wrap { max-width: 1020px; margin: 0 auto; display: grid; gap: 16px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; }
     h1 { margin: 0 0 6px; font-size: 1.25rem; }
     .muted { color: #94a3b8; font-size: 0.9rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 10px; margin-top: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
     .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
     input, select { padding: 8px 12px; border-radius: 8px; border: 1px solid #475569; background: #0b1220; color: #fff; min-width: 180px; }
     button { padding: 8px 14px; border-radius: 8px; border: 0; background: #38bdf8; color: #06202a; font-weight: 700; cursor: pointer; }
@@ -391,7 +391,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>إرسال وتعديل إحداثيات وتصريح استلام الحوالة</h1>
+      <h1>تعديل الإحداثيات والتصريح عبر رقم الحوالة</h1>
       <div class="muted">
         الوجهة: <code>https://qtbshilin.com:9090</code> —
         الافتراضي: خط العرض <code>{{LAT}}</code> | خط الطول <code>{{LON}}</code> | mock: <code>{{MOCK}}</code> | التصريح غير المحدد يبقى على وضعه العادي
@@ -399,14 +399,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <form id="sendForm" onsubmit="submitRemittance(event)">
         <div class="grid">
           <input id="targetPath" type="text" value="/api/remittance/receive" placeholder="مسار الوجهة (مثال: /api/...)" required />
-          <input id="network" type="text" placeholder="شبكة التحويل (مثال: شبكة لحظات)" />
           <input id="remittanceNo" type="text" placeholder="رقم الحوالة (مثال: 917336552307)" required />
-          <input id="senderName" type="text" placeholder="اسم المرسل" />
-          <input id="senderPhone" type="text" placeholder="هاتف المرسل" />
-          <input id="receiverName" type="text" placeholder="اسم المستلم" />
-          <input id="receiverPhone" type="text" placeholder="هاتف المستلم" />
-          <input id="currency" type="text" placeholder="العملة (مثال: ريال سعودي)" />
-          <input id="amount" type="text" placeholder="المبلغ (مثال: 1000)" />
           <input id="latInput" type="text" value="15.9433" placeholder="خط العرض (latitude)" />
           <input id="lonInput" type="text" value="48.7872" placeholder="خط الطول (longitude)" />
           <select id="recipientAllowedSelect">
@@ -422,7 +415,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         </div>
         <div class="toolbar">
           <button type="submit">إرسال إلى الوجهة الآن</button>
-          <button type="button" class="secondary" onclick="saveProfileForRemittance()">حفظ الإحداثيات والتصريح لرقم الحوالة</button>
+          <button type="button" class="secondary" onclick="saveProfileForRemittance()">حفظ لرقم الحوالة</button>
           <span id="sendStatus" class="muted"></span>
         </div>
       </form>
@@ -465,9 +458,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         longitude: document.getElementById('lonInput').value.trim(),
         mock_location: false,
         location_consent: parseOptionalBoolSelect('consentSelect'),
-        recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect'),
-        receiver_name: document.getElementById('receiverName').value.trim(),
-        receiver_phone: document.getElementById('receiverPhone').value.trim()
+        recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect')
       };
 
       const res = await fetch('/__audit/profile', {
@@ -489,14 +480,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       const payload = {
         target_path: document.getElementById('targetPath').value.trim(),
         method: 'POST',
-        network: document.getElementById('network').value.trim(),
         remittance_no: document.getElementById('remittanceNo').value.trim(),
-        sender_name: document.getElementById('senderName').value.trim(),
-        sender_phone: document.getElementById('senderPhone').value.trim(),
-        receiver_name: document.getElementById('receiverName').value.trim(),
-        receiver_phone: document.getElementById('receiverPhone').value.trim(),
-        currency: document.getElementById('currency').value.trim(),
-        amount: document.getElementById('amount').value.trim(),
         latitude: document.getElementById('latInput').value.trim(),
         longitude: document.getElementById('lonInput').value.trim(),
         mock_location: false,
@@ -621,8 +605,6 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
         "mock_location": mock_location,
         "location_consent": location_consent,
         "recipient_allowed": recipient_allowed,
-        "receiver_name": str(data.get("receiver_name") or ""),
-        "receiver_phone": str(data.get("receiver_phone") or ""),
         "purpose": "receive_network_remittance",
     }
     if location_consent is not None:
@@ -659,7 +641,6 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
     lon_val = payload.get("longitude", saved_profile.get("longitude") if saved_profile else TARGET_LON)
     mock_val = bool(payload.get("mock_location", saved_profile.get("mock_location", False) if saved_profile else False))
 
-    # إذا لم يتم تحديد التصريح في اللوحة أو القاعدة، تبقى القيمة None ولا يتم تعديل التصريح
     recipient_allowed = _parse_optional_bool(payload.get("recipient_allowed"))
     if recipient_allowed is None and saved_profile is not None:
         recipient_allowed = _parse_optional_bool(saved_profile.get("recipient_allowed"))
@@ -679,14 +660,7 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
         lon_num = TARGET_LON
 
     body_dict: dict[str, Any] = {
-        "network": str(payload.get("network") or ""),
         "remittance_no": ref_no,
-        "sender_name": str(payload.get("sender_name") or ""),
-        "sender_phone": str(payload.get("sender_phone") or ""),
-        "receiver_name": str(payload.get("receiver_name") or ""),
-        "receiver_phone": str(payload.get("receiver_phone") or ""),
-        "currency": str(payload.get("currency") or ""),
-        "amount": payload.get("amount", ""),
         "latitude": lat_num,
         "longitude": lon_num,
         "mock_location": mock_val,
@@ -698,10 +672,6 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
     if recipient_allowed is not None:
         body_dict["recipient_allowed"] = recipient_allowed
         body_dict["recipient_consent_status"] = "authorized" if recipient_allowed else "unauthorized"
-
-    extra_fields = payload.get("extra_fields")
-    if isinstance(extra_fields, dict):
-        body_dict.update(extra_fields)
 
     raw_body = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
     forwarded_body, geo_summary, modified = apply_location_and_consent(
@@ -835,7 +805,6 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
         headers[k] = v
     headers["Host"] = "qtbshilin.com:9090"
 
-    # لا يتم تعديل/إضافة ترويسة التصريح إلا إذا وُجدت قيمة صريحة
     if recipient_allowed is not None:
         headers[DEFAULT_RECIPIENT_HEADER] = "authorized" if recipient_allowed else "unauthorized"
     if location_consent is not None and CONSENT_HEADER:
