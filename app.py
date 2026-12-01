@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import ssl
 import threading
 import urllib.error
@@ -13,6 +14,39 @@ import uvicorn
 
 UPSTREAM_BASE = "https://qtbshilin.com:9090"
 SSL_CTX = ssl._create_unverified_context()
+
+# إحداثيات افتراضية لموقع سيئون، حضرموت، اليمن (يمكن تجاوزها عبر Environment Variables)
+DEFAULT_LAT = 15.9433
+DEFAULT_LON = 48.7872
+DEFAULT_MOCK = False
+
+# إعدادات التصريح الجغرافي (Location Consent)
+DEFAULT_CONSENT_GRANTED = True
+DEFAULT_CONSENT_HEADER = "X-Location-Consent"
+DEFAULT_CONSENT_FIELD = "location_consent"
+
+TARGET_LAT: float | None = (
+    float(os.environ["OVERRIDE_LAT"])
+    if os.environ.get("OVERRIDE_LAT") not in (None, "")
+    else DEFAULT_LAT
+)
+TARGET_LON: float | None = (
+    float(os.environ["OVERRIDE_LON"])
+    if os.environ.get("OVERRIDE_LON") not in (None, "")
+    else DEFAULT_LON
+)
+TARGET_MOCK: bool | None = (
+    os.environ["OVERRIDE_MOCK"].strip().lower() in ("1", "true", "yes")
+    if os.environ.get("OVERRIDE_MOCK") not in (None, "")
+    else DEFAULT_MOCK
+)
+CONSENT_GRANTED: bool = (
+    os.environ["LOCATION_CONSENT"].strip().lower() in ("1", "true", "yes", "granted")
+    if os.environ.get("LOCATION_CONSENT") not in (None, "")
+    else DEFAULT_CONSENT_GRANTED
+)
+CONSENT_HEADER: str = (os.environ.get("CONSENT_HEADER") or DEFAULT_CONSENT_HEADER).strip()
+CONSENT_FIELD: str = (os.environ.get("CONSENT_FIELD") or DEFAULT_CONSENT_FIELD).strip()
 
 STATE_LOCK = threading.Lock()
 AUDIT_LOGS: list[dict[str, Any]] = []
@@ -39,6 +73,7 @@ def extract_geo_summary(data: Any) -> dict[str, Any]:
         "mock_location": None,
         "has_remittance_location": False,
         "has_v1_prefix": False,
+        "consent_granted": CONSENT_GRANTED,
     }
 
     def scan(node: Any) -> None:
@@ -66,6 +101,161 @@ def extract_geo_summary(data: Any) -> dict[str, Any]:
     return found
 
 
+def _replace_v1_string(val: str, lat: float | None, lon: float | None) -> str:
+    if "remittance-location-v1|" not in val:
+        return val
+    parts = val.split("|")
+    for idx, part in enumerate(parts):
+        m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", part)
+        if m:
+            new_lat = lat if lat is not None else float(m.group(1))
+            new_lon = lon if lon is not None else float(m.group(2))
+            parts[idx] = f"{new_lat},{new_lon}"
+    return "|".join(parts)
+
+
+def rewrite_geo_node(
+    node: Any,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+) -> tuple[Any, bool]:
+    changed = False
+    if isinstance(node, dict):
+        new_dict: dict[str, Any] = {}
+        for k, v in node.items():
+            kl = str(k).lower()
+            if kl in ("latitude", "lat") and lat is not None:
+                if v != lat:
+                    changed = True
+                new_dict[k] = lat
+            elif kl in ("longitude", "lon", "lng") and lon is not None:
+                if v != lon:
+                    changed = True
+                new_dict[k] = lon
+            elif kl == "mock_location" and mock is not None:
+                if v != mock:
+                    changed = True
+                new_dict[k] = mock
+            else:
+                updated_v, sub_changed = rewrite_geo_node(v, lat, lon, mock)
+                if sub_changed:
+                    changed = True
+                new_dict[k] = updated_v
+        return new_dict, changed
+    if isinstance(node, list):
+        new_list = []
+        for item in node:
+            updated_item, sub_changed = rewrite_geo_node(item, lat, lon, mock)
+            if sub_changed:
+                changed = True
+            new_list.append(updated_item)
+        return new_list, changed
+    if isinstance(node, str) and "remittance-location-v1|" in node:
+        updated_str = _replace_v1_string(node, lat, lon)
+        if updated_str != node:
+            return updated_str, True
+    return node, False
+
+
+def apply_geo_override(
+    raw_body: bytes,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+) -> tuple[bytes, dict[str, Any], bool]:
+    if not raw_body or (lat is None and lon is None and mock is None):
+        empty_summary = extract_geo_summary(None)
+        if raw_body:
+            try:
+                empty_summary = extract_geo_summary(json.loads(raw_body.decode("utf-8")))
+            except Exception:
+                txt = raw_body.decode("utf-8", errors="replace")
+                empty_summary["has_v1_prefix"] = "remittance-location-v1|" in txt
+        return raw_body, empty_summary, False
+
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+        rewritten, modified = rewrite_geo_node(parsed, lat, lon, mock)
+        summary = extract_geo_summary(rewritten)
+        if modified:
+            return json.dumps(rewritten, ensure_ascii=False).encode("utf-8"), summary, True
+        return raw_body, summary, False
+    except Exception:
+        text = raw_body.decode("utf-8", errors="replace")
+        modified = False
+        if "remittance-location-v1|" in text:
+            new_text = _replace_v1_string(text, lat, lon)
+            if new_text != text:
+                text = new_text
+                modified = True
+        if lat is not None:
+            new_text = re.sub(
+                r'(["\']?lat(?:itude)?["\']?\s*[:=]\s*)-?\d+(?:\.\d+)?',
+                rf"\g<1>{lat}",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text:
+                text = new_text
+                modified = True
+        if lon is not None:
+            new_text = re.sub(
+                r'(["\']?l(?:on|ng|ongitude)["\']?\s*[:=]\s*)-?\d+(?:\.\d+)?',
+                rf"\g<1>{lon}",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text:
+                text = new_text
+                modified = True
+        summary = {
+            "latitude": lat,
+            "longitude": lon,
+            "mock_location": mock,
+            "has_remittance_location": "remittance_location" in text,
+            "has_v1_prefix": "remittance-location-v1|" in text,
+            "consent_granted": CONSENT_GRANTED,
+        }
+        return (text.encode("utf-8") if modified else raw_body), summary, modified
+
+
+def apply_location_and_consent(
+    raw_body: bytes,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+    consent_granted: bool,
+    consent_field: str,
+) -> tuple[bytes, dict[str, Any], bool]:
+    body_bytes, summary, modified = apply_geo_override(raw_body, lat, lon, mock)
+
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+        if isinstance(parsed, dict):
+            if lat is not None and "latitude" not in parsed and "lat" not in parsed:
+                parsed["latitude"] = lat
+                modified = True
+            if lon is not None and "longitude" not in parsed and "lon" not in parsed and "lng" not in parsed:
+                parsed["longitude"] = lon
+                modified = True
+            if mock is not None and "mock_location" not in parsed:
+                parsed["mock_location"] = mock
+                modified = True
+            if consent_field and parsed.get(consent_field) != consent_granted:
+                parsed[consent_field] = consent_granted
+                modified = True
+
+            summary = extract_geo_summary(parsed)
+            summary["consent_granted"] = consent_granted
+            return json.dumps(parsed, ensure_ascii=False).encode("utf-8"), summary, modified
+    except Exception:
+        pass
+
+    summary["consent_granted"] = consent_granted
+    return body_bytes, summary, modified
+
+
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -87,14 +277,18 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; margin-inline-start: 6px; }
     .ok { background: rgba(34,197,94,.2); color: #4ade80; }
     .warn { background: rgba(245,158,11,.2); color: #fbbf24; }
+    .mod { background: rgba(56,189,248,.2); color: #38bdf8; }
     pre { background: #0b1220; padding: 10px; border-radius: 8px; overflow-x: auto; direction: ltr; text-align: left; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>سجل التدقيق والمراقبة (Read-Only Audit Log)</h1>
-      <div class="muted">يعرض الطلبات الواردة وحالة حقول الموقع دون تعديل معاملات التحويل — الوجهة: <code>https://qtbshilin.com:9090</code></div>
+      <h1>سجل التدقيق والمراقبة (Audit &amp; Geo Override)</h1>
+      <div class="muted">
+        الوجهة: <code>https://qtbshilin.com:9090</code> —
+        الإحداثيات النشطة: خط العرض <code>{{LAT}}</code> | خط الطول <code>{{LON}}</code> | mock: <code>{{MOCK}}</code> | التصريح: <code>{{CONSENT}}</code>
+      </div>
       <div class="toolbar">
         <input id="filterInput" type="text" placeholder="فلترة بالمسار أو قيمة..." oninput="renderLogs()" />
         <button onclick="fetchLogs()">تحديث الآن</button>
@@ -137,14 +331,17 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         const mockBadge = mockVal === true
           ? '<span class="tag warn">mock_location: true</span>'
           : '<span class="tag ok">mock_location: ' + String(mockVal) + '</span>';
+        const modBadge = item.modified
+          ? '<span class="tag mod">modified</span>'
+          : '';
         return `
           <div class="log-item">
             <div>
               <strong>${item.method}</strong> <code>${item.path}</code>
-              ${mockBadge}
+              ${mockBadge}${modBadge}
               <span class="muted"> | الحالة: ${item.upstream_status} | ${item.timestamp}</span>
             </div>
-            <pre>${JSON.stringify({ geo_summary: item.geo_summary, body: item.body_preview }, null, 2)}</pre>
+            <pre>${JSON.stringify({ modified: item.modified, geo_summary: item.geo_summary, body: item.body_preview }, null, 2)}</pre>
           </div>
         `;
       }).join('');
@@ -158,9 +355,21 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 """
 
 
+@app.head("/")
+async def dashboard_head() -> Response:
+    return Response(status_code=200)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> HTMLResponse:
-    return HTMLResponse(content=HTML_DASHBOARD)
+    rendered = (
+        HTML_DASHBOARD
+        .replace("{{LAT}}", str(TARGET_LAT) if TARGET_LAT is not None else "غير مضبوط")
+        .replace("{{LON}}", str(TARGET_LON) if TARGET_LON is not None else "غير مضبوط")
+        .replace("{{MOCK}}", str(TARGET_MOCK) if TARGET_MOCK is not None else "غير مضبوط")
+        .replace("{{CONSENT}}", "granted" if CONSENT_GRANTED else "denied")
+    )
+    return HTMLResponse(content=rendered)
 
 
 @app.get("/__audit/logs")
@@ -176,22 +385,14 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
     target_path = f"/{full_path}" + (f"?{query_str}" if query_str else "")
     target_url = f"{UPSTREAM_BASE}{target_path}"
 
-    parsed_json: Any = None
-    geo_summary = {
-        "latitude": None,
-        "longitude": None,
-        "mock_location": None,
-        "has_remittance_location": False,
-        "has_v1_prefix": False,
-    }
-
-    if raw_body:
-        try:
-            parsed_json = json.loads(raw_body.decode("utf-8"))
-            geo_summary = extract_geo_summary(parsed_json)
-        except Exception:
-            text_preview = raw_body.decode("utf-8", errors="replace")
-            geo_summary["has_v1_prefix"] = "remittance-location-v1|" in text_preview
+    forwarded_body, geo_summary, modified = apply_location_and_consent(
+        raw_body,
+        TARGET_LAT,
+        TARGET_LON,
+        TARGET_MOCK,
+        CONSENT_GRANTED,
+        CONSENT_FIELD,
+    )
 
     headers = {}
     for k, v in request.headers.items():
@@ -200,10 +401,14 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
             continue
         headers[k] = v
     headers["Host"] = "qtbshilin.com:9090"
+    if CONSENT_HEADER:
+        headers[CONSENT_HEADER] = "granted" if CONSENT_GRANTED else "denied"
+    if modified:
+        headers["Content-Length"] = str(len(forwarded_body))
 
     req = urllib.request.Request(
         target_url,
-        data=raw_body if request.method not in ("GET", "HEAD") else None,
+        data=forwarded_body if request.method not in ("GET", "HEAD") else None,
         headers=headers,
         method=request.method,
     )
@@ -228,9 +433,10 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
                 "method": request.method,
                 "path": target_path,
                 "upstream_status": 502,
+                "modified": modified,
                 "geo_summary": geo_summary,
                 "headers": sanitize_headers(dict(request.headers)),
-                "body_preview": raw_body[:600].decode("utf-8", errors="replace"),
+                "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
             })
             if len(AUDIT_LOGS) > MAX_LOGS:
                 del AUDIT_LOGS[MAX_LOGS:]
@@ -242,9 +448,10 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
             "method": request.method,
             "path": target_path,
             "upstream_status": status_code,
+            "modified": modified,
             "geo_summary": geo_summary,
             "headers": sanitize_headers(dict(request.headers)),
-            "body_preview": raw_body[:600].decode("utf-8", errors="replace"),
+            "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
         })
         if len(AUDIT_LOGS) > MAX_LOGS:
             del AUDIT_LOGS[MAX_LOGS:]
